@@ -29,6 +29,7 @@ import (
 	deploymentFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/deployment"
 	k8sFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/k8s"
 	nodeFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/node"
+	redisFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/redis"
 	statefulsetFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/statefulset"
 	"github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/utils"
 
@@ -137,6 +138,11 @@ var _ = Describe("GitOps Operator Sequential E2E Tests", func() {
 
 			Eventually(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: argoCDInstance.Name + "-redis-ha-haproxy", Namespace: ns.Name}}, "60s", "5s").Should(deploymentFixture.HaveReadyReplicas(3))
 
+			By("verifying the Redis HA replicas are replicating from the master (ready pods alone do not show this)")
+			Eventually(func() error {
+				return redisFixture.HAReplicationError(ns.Name, argoCDInstance.Name+"-redis-ha-server", 3)
+			}, "5m", "10s").Should(Succeed())
+
 			By("verifying non-HA resources no longer exist, since HA is enabled")
 
 			Expect(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: argoCDInstance.Name + "-redis", Namespace: ns.Name}}).To(k8sFixture.NotExistByName())
@@ -206,6 +212,11 @@ var _ = Describe("GitOps Operator Sequential E2E Tests", func() {
 			Expect(configInitContainer.Resources.Limits.Memory().AsDec().String()).To(Equal("268435456"))
 			Expect(configInitContainer.Resources.Requests.Cpu().AsDec().String()).To(Equal("0.200"))
 			Expect(configInitContainer.Resources.Requests.Memory().AsDec().String()).To(Equal("134217728"))
+
+			By("verifying the Redis HA replicas are replicating again after the pods were restarted with the new resources")
+			Eventually(func() error {
+				return redisFixture.HAReplicationError(ns.Name, argoCDInstance.Name+"-redis-ha-server", 3)
+			}, "5m", "10s").Should(Succeed())
 
 			By("disabling HA on ArgoCD CR")
 
