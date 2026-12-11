@@ -214,6 +214,23 @@ var _ = Describe("GitOps Operator Parallel E2E Tests", func() {
 				// Return an empty string to signify the condition is not yet met.
 				return ""
 			}, "10m", "10s").Should(Equal("quay.io/devtools_gitops/guestbook_go:29437546.0"), "Image Updater did not update the Application image within timeout")
+
+			// GITOPS-11648: the operator overrode the container command with "/manager", so the
+			// manager ran as PID 1 without tini, nothing reaped the git processes it forks, and
+			// they piled up as zombies. The image's ENTRYPOINT is "tini -- /manager".
+			By("verifying the Image Updater runs under tini, so its child processes are reaped")
+			imageUpdaterDepl := "deployment/" + argoCD.Name + "-argocd-image-updater-controller"
+			pid1, err := osFixture.ExecCommandWithOutputParam(true, true, "kubectl", "exec", "-n", ns.Name, imageUpdaterDepl,
+				"-c", "argocd-image-updater-controller", "--", "sh", "-c", `cat /proc/1/cmdline`)
+			Expect(err).ToNot(HaveOccurred(), pid1)
+			Expect(pid1).To(ContainSubstring("tini"), "PID 1 in the Image Updater container is not tini: "+strings.ReplaceAll(pid1, "\x00", " "))
+
+			By("verifying the Image Updater container has no zombie processes after its update run")
+			zombies, err := osFixture.ExecCommandWithOutputParam(true, true, "kubectl", "exec", "-n", ns.Name, imageUpdaterDepl,
+				"-c", "argocd-image-updater-controller", "--", "sh", "-c",
+				`for s in /proc/[0-9]*/status; do n=; while read -r k v rest; do case "$k" in Name:) n="$v" ;; State:) [ "$v" = Z ] && echo "$n" ;; esac; done < "$s" 2>/dev/null; done; true`)
+			Expect(err).ToNot(HaveOccurred(), zombies)
+			Expect(strings.TrimSpace(zombies)).To(BeEmpty(), "zombie processes in the Image Updater container: "+zombies)
 		})
 	})
 })
