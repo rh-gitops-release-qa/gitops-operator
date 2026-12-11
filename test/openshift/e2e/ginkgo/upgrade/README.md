@@ -60,7 +60,7 @@ instance's cluster-scoped RBAC behind.
 |---|---|---|
 | Customised default instance (memory limit) | `01-default-instance.yaml` | limit is on the application controller StatefulSet |
 | Second Argo CD instance | `03-argocd.yaml` | `Available`, every component `Running` |
-| Redis HA | `03-argocd.yaml` | three ready Redis and three ready HAProxy replicas |
+| Redis HA | `03-argocd.yaml` | three ready Redis and three ready HAProxy replicas; one master with two replicas whose link is up (`INFO replication`) |
 | ApplicationSet controller, notifications, Dex SSO | `03-argocd.yaml` | Deployments are ready |
 | Server Route | `03-argocd.yaml` | Route is admitted |
 | RBAC policy, kustomize build options, extra config, custom health check | `03-argocd.yaml` | values are in `argocd-cm` and `argocd-rbac-cm` |
