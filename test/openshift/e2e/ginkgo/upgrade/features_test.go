@@ -18,9 +18,12 @@ package upgrade
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	rolloutmanagerv1alpha1 "github.com/argoproj-labs/argo-rollouts-manager/api/v1alpha1"
 	argov1beta1api "github.com/argoproj-labs/gitops-operator/argocd-operator/api/v1beta1"
@@ -35,6 +38,7 @@ import (
 	configmapFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/configmap"
 	deploymentFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/deployment"
 	k8sFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/k8s"
+	osFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/os"
 	routeFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/route"
 	statefulsetFixture "github.com/redhat-developer/gitops-operator/test/openshift/e2e/ginkgo/fixture/statefulset"
 	appsv1 "k8s.io/api/apps/v1"
@@ -154,6 +158,14 @@ func verifyFeatures() {
 	Eventually(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "argocd-redis-ha-haproxy", Namespace: "upgrade-argocd"}}, "5m", "10s").
 		Should(deploymentFixture.HaveReadyReplicas(3))
 
+	By("second instance: the Redis HA replicas are replicating from the master")
+
+	// Ready pods are not enough: the readiness probe only pings the local Redis. In
+	// GITOPS-10178 the upgrade to 1.21.0 dropped masterauth from redis.conf, every replica
+	// failed to sync with NOAUTH, and all three pods stayed Ready.
+	Eventually(func() error { return redisHAReplicationError("upgrade-argocd", "argocd-redis-ha-server", 3) }, "5m", "10s").
+		Should(Succeed())
+
 	By("second instance: ApplicationSet, notifications and Dex are deployed, and the server Route is admitted")
 
 	for _, name := range []string{"argocd-applicationset-controller", "argocd-notifications-controller", "argocd-dex-server"} {
@@ -236,4 +248,57 @@ func applicationControllerMemoryLimit(namespace string, statefulSetName string) 
 		return ""
 	}
 	return statefulSet.Spec.Template.Spec.Containers[0].Resources.Limits.Memory().String()
+}
+
+// redisHAReplicationError returns nil when exactly one of the Redis HA server pods is the
+// master, it has replicas-1 connected replicas, and every other pod is a replica whose link
+// to the master is up. It reads INFO replication from each pod.
+func redisHAReplicationError(namespace string, statefulSetName string, replicas int) error {
+	// The password is read inside the pod, so it never appears in the test output. Newer
+	// operators mount it at /app/config/redis-auth/auth; older ones set $AUTH.
+	const script = `p="$(cat /app/config/redis-auth/auth 2>/dev/null)"; [ -n "$p" ] || p="${AUTH:-}"; ` +
+		`REDISCLI_AUTH="$p" redis-cli info replication`
+
+	masters, replicasUp := 0, 0
+	var problems []string
+	for i := 0; i < replicas; i++ {
+		pod := fmt.Sprintf("%s-%d", statefulSetName, i)
+		out, err := osFixture.ExecCommandWithOutputParam(false, true,
+			"kubectl", "exec", "-n", namespace, "-c", "redis", "pod/"+pod, "--", "sh", "-c", script)
+		if err != nil {
+			return fmt.Errorf("%s: %w: %s", pod, err, out)
+		}
+		info := map[string]string{}
+		for _, line := range strings.Split(out, "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok {
+				info[k] = v
+			}
+		}
+		switch info["role"] {
+		case "master":
+			masters++
+			if want := strconv.Itoa(replicas - 1); info["connected_slaves"] != want {
+				problems = append(problems, fmt.Sprintf("%s is the master with connected_slaves=%q, want %s", pod, info["connected_slaves"], want))
+			}
+		case "slave":
+			if info["master_link_status"] == "up" {
+				replicasUp++
+			} else {
+				problems = append(problems, fmt.Sprintf("%s is a replica with master_link_status=%q", pod, info["master_link_status"]))
+			}
+		default:
+			problems = append(problems, fmt.Sprintf("%s has no replication role in its output: %q", pod, out))
+		}
+	}
+	if masters != 1 {
+		problems = append(problems, fmt.Sprintf("%d masters, want 1", masters))
+	}
+	if replicasUp != replicas-1 {
+		problems = append(problems, fmt.Sprintf("%d replicas with the link up, want %d", replicasUp, replicas-1))
+	}
+	if len(problems) > 0 {
+		GinkgoWriter.Println("redis HA replication:", strings.Join(problems, "; "))
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
